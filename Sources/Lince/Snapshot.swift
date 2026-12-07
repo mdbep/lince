@@ -10,7 +10,7 @@ enum Snapshot {
 
         // Miniatura, en reposo y con el ratón encima.
         for hovering in [false, true] {
-            let size = ThumbnailController.thumbnailSize(for: pointSize)
+            let size = ThumbnailView.size
             let view = ThumbnailView(frame: CGRect(origin: .zero, size: size))
             let window = host(view, size: size)
             view.setImage(image, pointSize: pointSize)
@@ -22,6 +22,23 @@ enum Snapshot {
 
         // Exportación: cada formato y tamaño, con sus medidas y peso reales.
         var report = ""
+
+        // La miniatura mide siempre lo mismo: se comprueba con capturas alargadas, altas y diminutas.
+        for (name, width, height, scale) in [("wide", 2400, 300, 2.0), ("tall", 500, 1800, 2.0), ("small", 120, 80, 2.0),
+                                              ("screen", 2880, 1800, 2.0)] {
+            let shape = testImage(width: width, height: height)
+            let points = CGSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+            let view = ThumbnailView(frame: CGRect(origin: .zero, size: ThumbnailView.size))
+            let window = host(view, size: ThumbnailView.size)
+            let started = Date()
+            view.setImage(shape, pointSize: points)
+            let elapsed = Date().timeIntervalSince(started) * 1000
+            write(view, to: directory.appendingPathComponent("thumbnail-\(name).png"))
+            let rect = ThumbnailView.imageRect(for: points, in: CGRect(origin: .zero, size: ThumbnailView.size))
+            report += "Miniatura \(name) (\(Int(points.width))x\(Int(points.height)) pt): vista \(Int(view.bounds.width))x"
+                + "\(Int(view.bounds.height)), captura en \(rect), preparada en \(String(format: "%.1f", elapsed)) ms\n"
+            _ = window
+        }
         for format in ExportFormat.allCases {
             for scale in [1.0, 0.5, 0.25] {
                 let capture = Capture(image: image, scale: 2, export: ExportOptions(format: format, scale: scale))
@@ -241,7 +258,7 @@ enum Snapshot {
 
         // Bandeja: la miniatura de delante con el contador de la pila, y una de detrás, atenuada.
         for (name, depth, count) in [("stack-front", 0, 3), ("stack-behind", 1, 0)] {
-            let size = ThumbnailController.thumbnailSize(for: CGSize(width: 800, height: 500))
+            let size = ThumbnailView.size
             let view = ThumbnailView(frame: CGRect(origin: .zero, size: size))
             view.setImage(image, pointSize: CGSize(width: 800, height: 500))
             let stackWindow = host(view, size: size)

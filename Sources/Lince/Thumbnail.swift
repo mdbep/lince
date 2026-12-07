@@ -41,7 +41,8 @@ final class ThumbnailManager {
             controller.panel.orderFrontRegardless()
         }
         if let source, !Theme.reduceMotion {
-            FlightAnimator.fly(image: capture.image, from: source, to: target, on: screen, completion: reveal)
+            FlightAnimator.fly(image: capture.image, backdrop: controller.backdrop, pointSize: capture.pointSize,
+                               from: source, to: target, on: screen, completion: reveal)
         } else {
             controller.isRevealed = true
             controller.panel.alphaValue = 0
@@ -156,8 +157,9 @@ final class ThumbnailManager {
 enum FlightAnimator {
     private static var windows: [NSWindow] = []
 
-    static func fly(image: CGImage, from source: CGRect, to target: CGRect, on screen: NSScreen,
-                    completion: @escaping () -> Void) {
+    /// `backdrop` es la versión desenfocada que rellena la miniatura alrededor de la captura.
+    static func fly(image: CGImage, backdrop: CGImage?, pointSize: CGSize, from source: CGRect, to target: CGRect,
+                    on screen: NSScreen, completion: @escaping () -> Void) {
         let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.isOpaque = false
@@ -176,10 +178,25 @@ enum FlightAnimator {
         let start = source.offsetBy(dx: -origin.x, dy: -origin.y)
         let end = target.offsetBy(dx: -origin.x, dy: -origin.y)
 
+        // La tarjeta acaba exactamente como la miniatura: fondo desenfocado y la captura encajada dentro.
         let card = CALayer()
-        card.contents = image
-        card.contentsGravity = .resizeAspect
         card.backgroundColor = NSColor(white: 0.1, alpha: 1).cgColor
+        let endBounds = CGRect(origin: .zero, size: end.size)
+        let fill = CALayer()
+        fill.contents = backdrop
+        fill.contentsGravity = .resizeAspectFill
+        fill.masksToBounds = true
+        fill.frame = endBounds
+        let scrim = CALayer()
+        scrim.backgroundColor = ThumbnailView.scrimColor.cgColor
+        scrim.frame = endBounds
+        let picture = CALayer()
+        picture.contents = image
+        picture.contentsGravity = .resizeAspectFill
+        picture.masksToBounds = true
+        picture.minificationFilter = .trilinear
+        picture.frame = ThumbnailView.imageRect(for: pointSize, in: endBounds)
+        for sublayer in [fill, scrim, picture] { card.addSublayer(sublayer) }
         card.masksToBounds = true
         card.cornerCurve = .continuous
         card.cornerRadius = ThumbnailView.cornerRadius
@@ -242,6 +259,19 @@ enum FlightAnimator {
         group.fillMode = .backwards
         card.add(group, forKey: "flight")
 
+        // Lo de dentro empieza ocupando toda el área capturada y encoge hasta su sitio en la miniatura.
+        let startBounds = CGRect(origin: .zero, size: start.size)
+        for sublayer in [fill, scrim, picture] {
+            let inner = CAAnimationGroup()
+            inner.animations = [
+                animate("position", from: CGPoint(x: startBounds.midX, y: startBounds.midY), to: sublayer.position),
+                animate("bounds", from: startBounds, to: sublayer.bounds),
+            ]
+            inner.duration = hold + duration
+            inner.fillMode = .backwards
+            sublayer.add(inner, forKey: "flight")
+        }
+
         let flashFade = CABasicAnimation(keyPath: "opacity")
         flashFade.fromValue = 0.4
         flashFade.toValue = 0
@@ -289,7 +319,7 @@ final class ThumbnailController {
         self.screen = screen
         self.manager = manager
 
-        let size = ThumbnailController.thumbnailSize(for: capture.pointSize)
+        let size = ThumbnailView.size
         naturalSize = size
         panel = NSPanel(contentRect: CGRect(origin: .zero, size: size),
                         styleMask: [.borderless, .nonactivatingPanel],
@@ -314,12 +344,8 @@ final class ThumbnailController {
         }
     }
 
-    static func thumbnailSize(for pointSize: CGSize) -> CGSize {
-        let maxSize = CGSize(width: 250, height: 156)
-        let ratio = min(maxSize.width / max(pointSize.width, 1), maxSize.height / max(pointSize.height, 1), 1)
-        return CGSize(width: max(190, (pointSize.width * ratio).rounded()),
-                      height: max(124, (pointSize.height * ratio).rounded()))
-    }
+    /// La captura desenfocada que rellena la miniatura; la animación de llegada usa la misma.
+    var backdrop: CGImage? { view.backdrop }
 
     func refreshImage() {
         view.setImage(capture.image, pointSize: capture.pointSize)
@@ -349,11 +375,9 @@ final class ThumbnailController {
     /// Rectángulo que ocupa la imagen dentro de la miniatura, en coordenadas de pantalla.
     var imageFrameOnScreen: CGRect? {
         guard !isDismissed, panel.isVisible else { return nil }
-        let frame = panel.frame, size = capture.pointSize
-        guard size.width > 0, size.height > 0 else { return frame }
-        let factor = min(frame.width / size.width, frame.height / size.height)
-        let width = size.width * factor, height = size.height * factor
-        return CGRect(x: frame.midX - width / 2, y: frame.midY - height / 2, width: width, height: height)
+        let frame = panel.frame
+        let local = ThumbnailView.imageRect(for: capture.pointSize, in: CGRect(origin: .zero, size: frame.size))
+        return local.offsetBy(dx: frame.minX, dy: frame.minY)
     }
 
     func dismiss() {
@@ -464,12 +488,34 @@ final class ThumbnailController {
 
 final class ThumbnailView: NSView, NSDraggingSource {
     static let cornerRadius: CGFloat = 12
+    /// Todas las miniaturas miden lo mismo, sea cual sea la forma de la captura.
+    static let size = CGSize(width: 240, height: 150)
+    /// Oscurece un poco el relleno desenfocado para que la captura destaque sobre él.
+    static let scrimColor = NSColor.black.withAlphaComponent(0.28)
+
+    /// Dónde va la captura dentro de la miniatura: entera y centrada. Si su forma es casi la de la miniatura,
+    /// la llena del todo (el recorte no se aprecia), y una captura pequeña no se amplía más del doble.
+    static func imageRect(for pointSize: CGSize, in bounds: CGRect) -> CGRect {
+        guard pointSize.width > 0, pointSize.height > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
+        let fit = min(bounds.width / pointSize.width, bounds.height / pointSize.height)
+        let fill = max(bounds.width / pointSize.width, bounds.height / pointSize.height)
+        if fill / fit < 1.06, fit <= 2 { return bounds }
+        let scale = min(fit, 2)
+        let width = (pointSize.width * scale).rounded(), height = (pointSize.height * scale).rounded()
+        return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+    }
     private static let ciContext = CIContext()
 
     fileprivate weak var controller: ThumbnailController?
 
+    private let fillLayer = CALayer()
+    private let scrimLayer = CALayer()
+    /// Sombra suave que despega la captura del relleno cuando no lo ocupa todo.
+    private let shadowLayer = CALayer()
     private let imageLayer = CALayer()
     private let blurLayer = CALayer()
+    private var pointSize = CGSize.zero
+    private(set) var backdrop: CGImage?
     private let tintLayer = CALayer()
     private let depthLayer = CALayer()
     private let badge = CATextLayer()
@@ -511,16 +557,29 @@ final class ThumbnailView: NSView, NSDraggingSource {
         layer?.borderWidth = 0.5
         layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
 
-        imageLayer.contentsGravity = .resizeAspect
+        // De abajo arriba: la captura desenfocada llenándolo todo, la captura nítida encajada dentro
+        // y, al pasar el ratón, otra vez el desenfoque y un velo para que se lean los botones.
+        fillLayer.contentsGravity = .resizeAspectFill
+        fillLayer.masksToBounds = true
+        scrimLayer.backgroundColor = Self.scrimColor.cgColor
+        imageLayer.contentsGravity = .resizeAspectFill
+        imageLayer.masksToBounds = true
         imageLayer.minificationFilter = .trilinear
-        blurLayer.contentsGravity = .resizeAspect
+        blurLayer.contentsGravity = .resizeAspectFill
+        blurLayer.masksToBounds = true
         blurLayer.opacity = 0
         tintLayer.backgroundColor = NSColor.black.withAlphaComponent(0.42).cgColor
         tintLayer.opacity = 0
-        for sublayer in [imageLayer, blurLayer, tintLayer] {
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowOpacity = 0.4
+        shadowLayer.shadowRadius = 7
+        shadowLayer.shadowOffset = CGSize(width: 0, height: -2)
+        for sublayer in [fillLayer, scrimLayer, shadowLayer, imageLayer, blurLayer, tintLayer] {
             sublayer.frame = bounds
-            sublayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
             layer?.addSublayer(sublayer)
+        }
+        for sublayer in [fillLayer, scrimLayer, blurLayer, tintLayer] {
+            sublayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         }
 
         buildOverlay()
@@ -535,15 +594,24 @@ final class ThumbnailView: NSView, NSDraggingSource {
     required init?(coder: NSCoder) { fatalError("init(coder:) no está soportado") }
 
     func setImage(_ image: CGImage, pointSize: CGSize) {
-        withoutActions { imageLayer.contents = image }
-        refreshExportChip()
-        // La versión desenfocada para el hover se prepara fuera del hilo principal.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let blurred = ThumbnailView.blurred(image)
-            DispatchQueue.main.async {
-                withoutActions { self?.blurLayer.contents = blurred ?? image }
-            }
+        self.pointSize = pointSize
+        // El desenfoque se hace sobre una copia reducida: son unos milisegundos y así está listo desde el primer instante.
+        backdrop = ThumbnailView.blurred(image) ?? image
+        withoutActions {
+            imageLayer.contents = image
+            fillLayer.contents = backdrop
+            blurLayer.contents = backdrop
+            layoutImage()
         }
+        refreshExportChip()
+    }
+
+    private func layoutImage() {
+        let rect = Self.imageRect(for: pointSize, in: bounds)
+        imageLayer.frame = rect
+        shadowLayer.frame = rect
+        shadowLayer.shadowPath = CGPath(rect: CGRect(origin: .zero, size: rect.size), transform: nil)
+        shadowLayer.isHidden = rect == bounds
     }
 
     static func blurred(_ image: CGImage) -> CGImage? {
@@ -712,7 +780,10 @@ final class ThumbnailView: NSView, NSDraggingSource {
 
     override func layout() {
         super.layout()
-        withoutActions { layoutBadge() }
+        withoutActions {
+            layoutImage()
+            layoutBadge()
+        }
     }
 
     // MARK: Formato y tamaño
@@ -946,10 +1017,6 @@ final class ThumbnailView: NSView, NSDraggingSource {
 
     /// Para las capturas internas de revisión de diseño.
     func debugSetHover(_ hovering: Bool) {
-        if hovering, blurLayer.contents == nil, let image = imageLayer.contents {
-            let cgImage = image as! CGImage
-            blurLayer.contents = ThumbnailView.blurred(cgImage)
-        }
         withoutActions {
             blurLayer.opacity = hovering ? 1 : 0
             tintLayer.opacity = hovering ? 1 : 0
